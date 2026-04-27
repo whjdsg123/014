@@ -1,10 +1,11 @@
-from flask import Blueprint, render_template, redirect, url_for, flash, request
+from flask import Blueprint, render_template, redirect, url_for, flash, request, jsonify, make_response
 from flask_login import login_required, current_user
 from app import db
 from app.models import (
     Asset, AssetCategory, PurchaseOrder, PurchaseOrderItem,
     UsageRecord, MaintenanceRecord, DisposalRecord, User
 )
+from app.utils import generate_asset_qr, generate_printable_labels, generate_batch_labels
 from datetime import datetime
 import uuid
 
@@ -353,3 +354,156 @@ def approve_disposal(record_id):
     db.session.commit()
     flash('处置申请已批准！', 'success')
     return redirect(url_for('asset.disposal_list'))
+
+@asset.route('/<int:asset_id>/qrcode')
+@login_required
+def get_asset_qrcode(asset_id):
+    asset_obj = Asset.query.get_or_404(asset_id)
+    qr_code = generate_asset_qr(asset_obj)
+    
+    return jsonify({
+        'success': True,
+        'asset_id': asset_obj.id,
+        'asset_code': asset_obj.asset_code,
+        'qrcode': qr_code,
+        'qrcode_data': f"asset:{asset_obj.id}:{asset_obj.asset_code}"
+    })
+
+@asset.route('/<int:asset_id>/label')
+@login_required
+def get_asset_label(asset_id):
+    asset_obj = Asset.query.get_or_404(asset_id)
+    qr_code = generate_asset_qr(asset_obj)
+    
+    return render_template('asset/label.html', asset=asset_obj, qr_code=qr_code)
+
+@asset.route('/<int:asset_id>/label/print')
+@login_required
+def print_asset_label(asset_id):
+    asset_obj = Asset.query.get_or_404(asset_id)
+    labels_html = generate_printable_labels([asset_obj])
+    
+    response = make_response(labels_html)
+    response.headers['Content-Type'] = 'text/html; charset=utf-8'
+    return response
+
+@asset.route('/batch/labels', methods=['GET', 'POST'])
+@login_required
+def batch_labels():
+    if request.method == 'POST':
+        asset_ids = request.form.getlist('asset_ids')
+        if not asset_ids:
+            flash('请至少选择一个资产。', 'warning')
+            return redirect(url_for('asset.batch_labels'))
+        
+        assets = Asset.query.filter(Asset.id.in_(asset_ids)).all()
+        labels_html = generate_printable_labels(assets)
+        
+        response = make_response(labels_html)
+        response.headers['Content-Type'] = 'text/html; charset=utf-8'
+        return response
+    
+    assets = Asset.query.filter(Asset.status != 'disposed').order_by(Asset.created_at.desc()).all()
+    categories = AssetCategory.query.all()
+    
+    return render_template('asset/batch_labels.html', assets=assets, categories=categories)
+
+@asset.route('/batch/labels/by_category', methods=['GET', 'POST'])
+@login_required
+def batch_labels_by_category():
+    if request.method == 'POST':
+        category_id = request.form.get('category_id', type=int)
+        if not category_id:
+            flash('请选择资产类别。', 'warning')
+            return redirect(url_for('asset.batch_labels_by_category'))
+        
+        assets = Asset.query.filter_by(
+            category_id=category_id,
+            status='in_store'
+        ).all()
+        
+        if not assets:
+            flash('该类别下没有可用的资产。', 'warning')
+            return redirect(url_for('asset.batch_labels_by_category'))
+        
+        labels_html = generate_printable_labels(assets)
+        
+        response = make_response(labels_html)
+        response.headers['Content-Type'] = 'text/html; charset=utf-8'
+        return response
+    
+    categories = AssetCategory.query.all()
+    return render_template('asset/batch_labels_category.html', categories=categories)
+
+@asset.route('/<int:asset_id>/generate_qrcode', methods=['POST'])
+@login_required
+def generate_qrcode_for_asset(asset_id):
+    if not current_user.is_admin():
+        return jsonify({
+            'success': False,
+            'message': '您没有权限生成二维码。'
+        }), 403
+    
+    asset_obj = Asset.query.get_or_404(asset_id)
+    qr_code = generate_asset_qr(asset_obj)
+    
+    asset_obj.qr_code = qr_code
+    db.session.commit()
+    
+    return jsonify({
+        'success': True,
+        'message': '二维码已生成并保存。',
+        'qrcode': qr_code
+    })
+
+@asset.route('/batch/generate_qrcodes', methods=['POST'])
+@login_required
+def batch_generate_qrcodes():
+    if not current_user.is_admin():
+        flash('您没有权限。', 'danger')
+        return redirect(url_for('asset.list_assets'))
+    
+    asset_ids = request.form.getlist('asset_ids')
+    if not asset_ids:
+        flash('请至少选择一个资产。', 'warning')
+        return redirect(url_for('asset.list_assets'))
+    
+    assets = Asset.query.filter(Asset.id.in_(asset_ids)).all()
+    count = 0
+    
+    for asset_obj in assets:
+        qr_code = generate_asset_qr(asset_obj)
+        asset_obj.qr_code = qr_code
+        count += 1
+    
+    db.session.commit()
+    flash(f'已成功为 {count} 个资产生成二维码。', 'success')
+    return redirect(url_for('asset.list_assets'))
+
+@asset.route('/scan', methods=['GET', 'POST'])
+@login_required
+def scan_asset():
+    if request.method == 'POST':
+        scan_data = request.form.get('scan_data', '')
+        
+        if not scan_data.startswith('asset:'):
+            flash('无效的资产标签数据。', 'danger')
+            return redirect(url_for('asset.scan_asset'))
+        
+        parts = scan_data.split(':')
+        if len(parts) >= 2:
+            try:
+                asset_id = int(parts[1])
+                asset_obj = Asset.query.get(asset_id)
+                
+                if asset_obj:
+                    return redirect(url_for('asset.asset_detail', asset_id=asset_id))
+                else:
+                    flash('未找到该资产。', 'danger')
+            except ValueError:
+                flash('无效的资产ID。', 'danger')
+        
+        flash('扫描数据格式不正确。', 'danger')
+        return redirect(url_for('asset.scan_asset'))
+    
+    return render_template('asset/scan.html')

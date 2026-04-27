@@ -4,6 +4,13 @@ from app import db
 from app.models import (
     Reservation, Asset, AssetCategory, User, UsageRecord
 )
+from app.utils import (
+    get_role_config,
+    check_reservation_permission,
+    get_user_available_assets,
+    can_approve_reservation,
+    get_pending_approvals_for_user
+)
 from datetime import datetime, timedelta
 import uuid
 from dateutil.parser import parse as date_parse
@@ -95,9 +102,28 @@ def create_reservation():
             flash('所选资产不可用。', 'danger')
             return redirect(url_for('reservation.create_reservation'))
         
+        permission_result = check_reservation_permission(
+            current_user, 
+            asset, 
+            start_time, 
+            end_time
+        )
+        
+        if not permission_result['can_reserve']:
+            flash(permission_result['message'], 'danger')
+            return redirect(url_for('reservation.create_reservation'))
+        
         if not check_asset_available(asset_id, start_time, end_time):
             flash('该资产在所选时间段已被预约，请选择其他时间。', 'danger')
             return redirect(url_for('reservation.create_reservation'))
+        
+        if permission_result['requires_approval']:
+            status = 'pending'
+            approval_level = permission_result.get('approval_level', 'dept_manager')
+            message = f'预约申请已提交，需要 {approval_level} 级别审批。'
+        else:
+            status = 'approved'
+            message = '预约已自动批准（无需审批）。'
         
         reservation_obj = Reservation(
             asset_id=asset_id,
@@ -105,33 +131,44 @@ def create_reservation():
             purpose=purpose,
             start_time=start_time,
             end_time=end_time,
-            status='pending'
+            status=status
         )
+        
+        if status == 'approved':
+            reservation_obj.approved_by = current_user.id
+            reservation_obj.approved_at = datetime.utcnow()
+            reservation_obj.scan_code = generate_scan_code()
+        
         db.session.add(reservation_obj)
         db.session.commit()
         
-        flash('预约申请已提交，等待审批。', 'success')
+        flash(message, 'success')
         return redirect(url_for('reservation.reservation_detail', reservation_id=reservation_obj.id))
     
-    high_value_categories = AssetCategory.query.filter_by(is_high_value=True).all()
-    assets = []
-    for category in high_value_categories:
-        category_assets = Asset.query.filter_by(
-            category_id=category.id,
-            status='in_store'
-        ).all()
-        assets.extend(category_assets)
+    assets = get_user_available_assets(current_user)
+    role_config = get_role_config(current_user.role)
     
-    return render_template('reservation/create.html', assets=assets)
+    return render_template('reservation/create.html', 
+                          assets=assets,
+                          role_config=role_config,
+                          user_role=current_user.role)
 
 @reservation.route('/<int:reservation_id>/approve')
 @login_required
 def approve_reservation(reservation_id):
-    if not current_user.is_admin():
-        flash('您没有审批权限。', 'danger')
-        return redirect(url_for('reservation.list_reservations'))
-    
     reservation_obj = Reservation.query.get_or_404(reservation_id)
+    
+    if not can_approve_reservation(current_user, reservation_obj):
+        role_config = get_role_config(current_user.role)
+        approve_threshold = role_config.get('approve_threshold', 0)
+        asset = Asset.query.get(reservation_obj.asset_id)
+        asset_value = asset.total_value if asset else 0
+        
+        if approve_threshold > 0 and asset_value > approve_threshold:
+            flash(f'您的审批权限不足。您可审批的最大资产价值为 ¥{approve_threshold:,.2f}，此资产价值为 ¥{asset_value:,.2f}', 'danger')
+        else:
+            flash('您没有审批权限。', 'danger')
+        return redirect(url_for('reservation.list_reservations'))
     
     if reservation_obj.status != 'pending':
         flash('只能审批待审批状态的预约。', 'warning')
@@ -158,11 +195,11 @@ def approve_reservation(reservation_id):
 @reservation.route('/<int:reservation_id>/reject', methods=['POST'])
 @login_required
 def reject_reservation(reservation_id):
-    if not current_user.is_admin():
+    reservation_obj = Reservation.query.get_or_404(reservation_id)
+    
+    if not can_approve_reservation(current_user, reservation_obj):
         flash('您没有审批权限。', 'danger')
         return redirect(url_for('reservation.list_reservations'))
-    
-    reservation_obj = Reservation.query.get_or_404(reservation_id)
     
     if reservation_obj.status != 'pending':
         flash('只能拒绝待审批状态的预约。', 'warning')
@@ -352,3 +389,73 @@ def cancel_reservation(reservation_id):
     
     flash('预约已取消。', 'info')
     return redirect(url_for('reservation.list_reservations'))
+
+@reservation.route('/pending_approvals')
+@login_required
+def pending_approvals():
+    if current_user.role == 'user':
+        flash('您没有审批权限。', 'danger')
+        return redirect(url_for('reservation.my_reservations'))
+    
+    approvable_reservations = get_pending_approvals_for_user(current_user)
+    
+    role_config = get_role_config(current_user.role)
+    approve_threshold = role_config.get('approve_threshold', 0)
+    
+    return render_template('reservation/pending_approvals.html',
+                          reservations=approvable_reservations,
+                          approve_threshold=approve_threshold,
+                          user_role=current_user.role)
+
+@reservation.route('/check_permission', methods=['GET'])
+@login_required
+def check_permission():
+    asset_id = request.args.get('asset_id', type=int)
+    start_time_str = request.args.get('start_time', '')
+    end_time_str = request.args.get('end_time', '')
+    
+    if not all([asset_id, start_time_str, end_time_str]):
+        return jsonify({
+            'success': False,
+            'message': '参数不完整'
+        })
+    
+    try:
+        start_time = date_parse(start_time_str)
+        end_time = date_parse(end_time_str)
+    except:
+        return jsonify({
+            'success': False,
+            'message': '时间格式错误'
+        })
+    
+    asset = Asset.query.get(asset_id)
+    if not asset:
+        return jsonify({
+            'success': False,
+            'message': '资产不存在'
+        })
+    
+    result = check_reservation_permission(current_user, asset, start_time, end_time)
+    
+    return jsonify({
+        'success': True,
+        'data': result
+    })
+
+@reservation.route('/permission_info')
+@login_required
+def permission_info():
+    role_config = get_role_config(current_user.role)
+    
+    return jsonify({
+        'success': True,
+        'role': current_user.role,
+        'permissions': {
+            'max_duration_hours': role_config.get('max_duration_hours', 4),
+            'max_value_threshold': role_config.get('max_value_threshold', 0),
+            'requires_approval': role_config.get('requires_approval', True),
+            'can_approve': role_config.get('can_approve', False),
+            'approve_threshold': role_config.get('approve_threshold', 0)
+        }
+    })

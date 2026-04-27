@@ -54,6 +54,28 @@ def initdb():
         finance.set_password('finance123')
         db.session.add(finance)
     
+    dept_manager = User.query.filter_by(username='manager').first()
+    if not dept_manager:
+        dept_manager = User(
+            username='manager',
+            email='manager@example.com',
+            role='dept_manager',
+            department='技术部'
+        )
+        dept_manager.set_password('manager123')
+        db.session.add(dept_manager)
+    
+    regular_user = User.query.filter_by(username='user').first()
+    if not regular_user:
+        regular_user = User(
+            username='user',
+            email='user@example.com',
+            role='user',
+            department='技术部'
+        )
+        regular_user.set_password('user123')
+        db.session.add(regular_user)
+    
     categories = [
         {'name': '电子设备', 'depreciable_years': 5, 'is_high_value': True, 'description': '电脑、服务器等电子设备'},
         {'name': '办公家具', 'depreciable_years': 10, 'is_high_value': False, 'description': '办公桌、椅子等'},
@@ -70,8 +92,11 @@ def initdb():
     
     db.session.commit()
     print('数据库初始化完成！')
-    print('管理员账户: admin / admin123')
-    print('财务账户: finance / finance123')
+    print('测试账户:')
+    print('  管理员: admin / admin123')
+    print('  财务: finance / finance123')
+    print('  部门经理: manager / manager123')
+    print('  普通用户: user / user123')
 
 @app.cli.command()
 def sample_data():
@@ -100,6 +125,57 @@ def sample_data():
             )
             db.session.add(asset)
         
+        projector_category = AssetCategory.query.filter_by(name='投影仪').first()
+        if projector_category:
+            projectors = [
+                ('高级投影仪 - 会议室A', 'EPSON CB-L510U', 15000.0),
+                ('高级投影仪 - 会议室B', 'EPSON CB-L510U', 15000.0),
+                ('便携投影仪', 'EPSON EF-100', 8000.0),
+            ]
+            for i, (name, spec, price) in enumerate(projectors):
+                asset = Asset(
+                    asset_code=f'PROJ-{20240200 + i}',
+                    name=name,
+                    category_id=projector_category.id,
+                    specification=spec,
+                    unit='台',
+                    quantity=1,
+                    unit_price=price,
+                    total_value=price,
+                    net_value=price,
+                    location=f'设备库',
+                    status='in_store',
+                    purchase_date=datetime.now() - timedelta(days=180),
+                    depreciable_years=5,
+                    accumulated_depreciation=0.0
+                )
+                db.session.add(asset)
+        
+        camera_category = AssetCategory.query.filter_by(name='摄像机').first()
+        if camera_category:
+            cameras = [
+                ('专业摄像机 4K', 'SONY FX3', 35000.0),
+                ('高清摄像机', 'SONY ZV-E1', 22000.0),
+            ]
+            for i, (name, spec, price) in enumerate(cameras):
+                asset = Asset(
+                    asset_code=f'CAM-{20240300 + i}',
+                    name=name,
+                    category_id=camera_category.id,
+                    specification=spec,
+                    unit='台',
+                    quantity=1,
+                    unit_price=price,
+                    total_value=price,
+                    net_value=price,
+                    location=f'设备库',
+                    status='in_store',
+                    purchase_date=datetime.now() - timedelta(days=90),
+                    depreciable_years=5,
+                    accumulated_depreciation=0.0
+                )
+                db.session.add(asset)
+        
         year = datetime.now().year
         for month in range(1, 13):
             budget = Budget(
@@ -116,8 +192,18 @@ def sample_data():
         
         db.session.commit()
         print('示例数据已添加！')
+        print('  - 5台台式电脑')
+        print('  - 3台投影仪')
+        print('  - 2台摄像机')
     else:
         print('请先运行 initdb 命令初始化数据库。')
+
+@app.cli.command()
+def run_reminders():
+    from app.utils.scheduler import run_all_checks
+    with app.app_context():
+        run_all_checks(app)
+    print('提醒检查已完成！')
 
 if __name__ == '__main__':
     app.run(debug=True, host='0.0.0.0', port=5000)

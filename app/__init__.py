@@ -41,6 +41,9 @@ def create_app(config_name='default'):
     from .notification import notification as notification_blueprint
     app.register_blueprint(notification_blueprint, url_prefix='/notification')
     
+    from app.utils.scheduler import init_scheduler
+    init_scheduler(app)
+    
     return app
 
 from app import models
